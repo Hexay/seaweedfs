@@ -32,6 +32,12 @@ type EntryMover interface {
 	MoveEntry(oldKey, newKey string, oldEntry, newEntry *filer_pb.Entry, signatures []int32) error
 }
 
+// EntryHolder is an optional capability for sinks that can prove the copy at key
+// is what CreateEntry would write for the entry. Any doubt must answer false.
+type EntryHolder interface {
+	HoldsEntry(key string, entry *filer_pb.Entry) bool
+}
+
 // RenameTargetWriter can guard a queued rename against a newer write at the
 // target. A retry after the old name failed to delete must still retry that
 // delete even when the target has moved on.

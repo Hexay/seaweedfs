@@ -3,6 +3,7 @@ package S3Sink
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
 	"fmt"
 	"maps"
@@ -27,9 +28,13 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/replication/sink"
 	"github.com/seaweedfs/seaweedfs/weed/replication/source"
 	"github.com/seaweedfs/seaweedfs/weed/util"
+	"google.golang.org/protobuf/proto"
 )
 
 const uploadPartSize = 8 * 1024 * 1024
+
+// entryDigestKey is the user metadata that names the entry an object was uploaded from.
+const entryDigestKey = "seaweedfs-entry-digest"
 
 type S3Sink struct {
 	conn                          s3iface.S3API
@@ -244,6 +249,9 @@ func (s3sink *S3Sink) CreateEntry(key string, entry *filer_pb.Entry, signatures 
 	if _, found := metadata["mtime"]; !found {
 		metadata["mtime"] = aws.String(strconv.FormatInt(entry.Attributes.Mtime, 10))
 	}
+	if digest := s3sink.entryDigest(entry); digest != "" && remote_storage.MetadataSize(metadata)+len(entryDigestKey)+len(digest) <= remote_storage.MaxMetadataSize {
+		metadata[entryDigestKey] = aws.String(digest)
+	}
 	if size := remote_storage.MetadataSize(metadata); size <= remote_storage.MaxMetadataSize {
 		uploadInput.Metadata = metadata
 	} else {
@@ -264,6 +272,52 @@ func (s3sink *S3Sink) CreateEntry(key string, entry *filer_pb.Entry, signatures 
 
 	return err
 
+}
+
+// HoldsEntry reports whether the object at key was uploaded from this data and
+// these stored attributes. Size and times alone cannot tell: a failed upload
+// that was skipped can leave older data of the same size there.
+func (s3sink *S3Sink) HoldsEntry(key string, entry *filer_pb.Entry) bool {
+	digest := s3sink.entryDigest(entry)
+	if digest == "" {
+		return false
+	}
+	head, err := s3sink.conn.HeadObject(&s3.HeadObjectInput{
+		Bucket: aws.String(s3sink.bucket),
+		Key:    aws.String(cleanKey(key)),
+	})
+	if err != nil || aws.Int64Value(head.ContentLength) != int64(filer.FileSize(entry)) {
+		return false
+	}
+	for name, value := range head.Metadata {
+		if strings.EqualFold(name, entryDigestKey) {
+			return aws.StringValue(value) == digest
+		}
+	}
+	return false
+}
+
+// entryDigest covers all of an entry that CreateEntry reads, so not its mode or
+// owner. It is empty when the entry cannot be marshaled.
+func (s3sink *S3Sink) entryDigest(entry *filer_pb.Entry) string {
+	attr := entry.GetAttributes()
+	stored := proto.Clone(&filer_pb.Entry{
+		Content:  entry.Content,
+		Chunks:   entry.Chunks,
+		Extended: entry.Extended,
+		Attributes: &filer_pb.FuseAttributes{
+			FileSize: attr.GetFileSize(),
+			Mtime:    attr.GetMtime(),
+			Mime:     attr.GetMime(),
+			Md5:      attr.GetMd5(),
+		},
+	}).(*filer_pb.Entry)
+	filer_pb.BeforeEntrySerialization(stored.Chunks)
+	data, err := proto.MarshalOptions{Deterministic: true}.Marshal(stored)
+	if err != nil {
+		return ""
+	}
+	return fmt.Sprintf("%x", sha256.Sum256(append(data, s3sink.acl...)))
 }
 
 func fitPartSize(partSize, size int64, maxParts int) int64 {

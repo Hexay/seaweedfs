@@ -853,6 +853,12 @@ func genProcessFunction(sourcePath string, targetPath string, excludePaths []str
 					return nil
 				}
 
+				// a chmod or chown need not send the data again
+				if holder, ok := dataSink.(sink.EntryHolder); ok && !message.OldEntry.IsDirectory && !message.NewEntry.IsDirectory && filer.IsSameData(message.OldEntry, message.NewEntry) &&
+					holder.HoldsEntry(buildKey(dataSink, message, targetPath, sourceNewKey, sourcePath), message.NewEntry) {
+					return nil
+				}
+
 				// in-place update (same path): mutate via UpdateEntry; never
 				// delete-then-recreate the same key.
 				if doDeleteFiles {

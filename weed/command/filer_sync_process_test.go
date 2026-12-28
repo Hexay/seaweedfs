@@ -326,6 +326,58 @@ func checkInPlaceUpdate(t *testing.T, newParentPath string) {
 	}
 }
 
+type holdingSyncSink struct {
+	*recordingSyncSink
+	holds   bool
+	askedOf []string
+}
+
+func (s *holdingSyncSink) HoldsEntry(key string, entry *filer_pb.Entry) bool {
+	s.askedOf = append(s.askedOf, key)
+	return s.holds
+}
+
+func TestGenProcessFunctionSkipsEntryTheSinkHolds(t *testing.T) {
+	file := func(name, chunk string, mode uint32) *filer_pb.Entry {
+		return &filer_pb.Entry{
+			Name:       name,
+			Attributes: &filer_pb.FuseAttributes{FileMode: mode, FileSize: 4},
+			Chunks:     []*filer_pb.FileChunk{{FileId: "3,01637037d6", ETag: chunk, Size: 4}},
+		}
+	}
+	for name, tc := range map[string]struct {
+		newEntry *filer_pb.Entry
+		holds    bool
+		asked    []string
+		written  int
+	}{
+		"mode changed":                    {file("a", "x", 0600), true, []string{"/dest/dir/a"}, 0},
+		"mode changed, target not proven": {file("a", "x", 0600), false, []string{"/dest/dir/a"}, 1},
+		"data changed":                    {file("a", "y", 0600), true, nil, 1},
+		"renamed":                         {file("b", "x", 0644), true, nil, 1},
+	} {
+		for _, doDeleteFiles := range []bool{false, true} {
+			t.Run(name, func(t *testing.T) {
+				dataSink := &holdingSyncSink{recordingSyncSink: &recordingSyncSink{updateFoundExisting: true}, holds: tc.holds}
+				err := genProcessFunction("/foo", "/dest", nil, nil, nil, nil, dataSink, doDeleteFiles, false)(&filer_pb.SubscribeMetadataResponse{
+					Directory: "/foo/dir",
+					EventNotification: &filer_pb.EventNotification{
+						OldEntry:      file("a", "x", 0644),
+						NewEntry:      tc.newEntry,
+						NewParentPath: "/foo/dir",
+					},
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if written := len(dataSink.createKeys) + len(dataSink.updateKeys); written != tc.written || !equalSyncStrings(dataSink.askedOf, tc.asked) {
+					t.Fatalf("written %d asked %v, want %d %v", written, dataSink.askedOf, tc.written, tc.asked)
+				}
+			})
+		}
+	}
+}
+
 // When an in-place update finds no existing entry on the sink, it falls back to
 // delete-then-create on the same key — and must delete before create, or the
 // recreated entry would be removed.

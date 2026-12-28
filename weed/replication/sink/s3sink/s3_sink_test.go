@@ -61,6 +61,7 @@ func TestBuildTaggingString_ShouldURLEncodeValues(t *testing.T) {
 type capturePutRoundTripper struct {
 	uploadReq *http.Request
 	requests  []string
+	head      *http.Response
 }
 
 func (c *capturePutRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -71,6 +72,10 @@ func (c *capturePutRoundTripper) RoundTrip(req *http.Request) (*http.Response, e
 	if req.Body != nil {
 		_, _ = io.Copy(io.Discard, req.Body)
 		_ = req.Body.Close()
+	}
+	if req.Method == http.MethodHead {
+		c.head.Body, c.head.Request = http.NoBody, req
+		return c.head, nil
 	}
 	return &http.Response{
 		StatusCode: http.StatusOK,
@@ -262,7 +267,7 @@ func TestS3SinkCreateEntryForwardsUserMetadata(t *testing.T) {
 			metadata = append(metadata, k)
 		}
 	}
-	require.ElementsMatch(t, []string{"X-Amz-Meta-Project", "X-Amz-Meta-Legacy-Key", "X-Amz-Meta-Mtime"}, metadata)
+	require.ElementsMatch(t, []string{"X-Amz-Meta-Project", "X-Amz-Meta-Legacy-Key", "X-Amz-Meta-Mtime", "X-Amz-Meta-Seaweedfs-Entry-Digest"}, metadata)
 	require.Equal(t, "alpha", rt.uploadReq.Header.Get("X-Amz-Meta-Project"))
 	require.Equal(t, "old", rt.uploadReq.Header.Get("X-Amz-Meta-Legacy-Key"))
 	require.Equal(t, "1700000000", rt.uploadReq.Header.Get("X-Amz-Meta-Mtime"))
@@ -322,6 +327,52 @@ func TestS3SinkCreateEntrySkipsOversizedMetadata(t *testing.T) {
 	require.NoError(t, sink.CreateEntry("/dir/fits.bin", entry, nil))
 	require.Equal(t, string(entry.Extended["X-Amz-Meta-Big"]), rt.uploadReq.Header.Get("X-Amz-Meta-Big"))
 	require.Equal(t, "1700000000", rt.uploadReq.Header.Get("X-Amz-Meta-Mtime"))
+}
+
+func TestS3SinkHoldsEntry(t *testing.T) {
+	uploaded := &filer_pb.Entry{
+		Attributes: &filer_pb.FuseAttributes{FileSize: 4, Mtime: 1700000000, Mime: "text/plain", FileMode: 0644},
+		Chunks:     []*filer_pb.FileChunk{{FileId: "3,01637037d6", Size: 4, ETag: "a", ModifiedTsNs: 1}},
+		Extended:   map[string][]byte{s3_constants.AmzObjectTaggingPrefix + "env": []byte("prod")},
+	}
+	for name, tc := range map[string]struct {
+		change func(*S3Sink, *filer_pb.Entry, *http.Response)
+		want   bool
+	}{
+		"unchanged": {func(*S3Sink, *filer_pb.Entry, *http.Response) {}, true},
+		"mode and owner": {func(_ *S3Sink, e *filer_pb.Entry, _ *http.Response) {
+			e.Attributes.FileMode, e.Attributes.Uid, e.Attributes.Gid, e.Attributes.Ctime = 0600, 7, 7, 1800000000
+		}, true},
+		"chunk named by Fid": {func(_ *S3Sink, e *filer_pb.Entry, _ *http.Response) {
+			filer_pb.BeforeEntrySerialization(e.Chunks)
+		}, true},
+		"other chunk of the same size": {func(_ *S3Sink, e *filer_pb.Entry, _ *http.Response) { e.Chunks[0].FileId = "3,02637037d6" }, false},
+		"times":                        {func(_ *S3Sink, e *filer_pb.Entry, _ *http.Response) { e.Attributes.Mtime++ }, false},
+		"content type":                 {func(_ *S3Sink, e *filer_pb.Entry, _ *http.Response) { e.Attributes.Mime = "text/html" }, false},
+		"tag": {func(_ *S3Sink, e *filer_pb.Entry, _ *http.Response) {
+			e.Extended[s3_constants.AmzObjectTaggingPrefix+"env"] = []byte("test")
+		}, false},
+		"header": {func(_ *S3Sink, e *filer_pb.Entry, _ *http.Response) {
+			e.Extended["Expires"] = []byte("Wed, 21 Oct 2026 07:28:00 GMT")
+		}, false},
+		"sink acl":       {func(s *S3Sink, _ *filer_pb.Entry, _ *http.Response) { s.acl = "private" }, false},
+		"object missing": {func(_ *S3Sink, _ *filer_pb.Entry, head *http.Response) { head.StatusCode = http.StatusNotFound }, false},
+		"HEAD forbidden": {func(_ *S3Sink, _ *filer_pb.Entry, head *http.Response) { head.StatusCode = http.StatusForbidden }, false},
+		"object cut":     {func(_ *S3Sink, _ *filer_pb.Entry, head *http.Response) { head.Header.Set("Content-Length", "3") }, false},
+		"object without digest": {func(_ *S3Sink, _ *filer_pb.Entry, head *http.Response) {
+			head.Header.Del("X-Amz-Meta-" + entryDigestKey)
+		}, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s, rt := newCapturingS3Sink(t)
+			entry := proto.Clone(uploaded).(*filer_pb.Entry)
+			rt.head = &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Length": []string{"4"}}}
+			rt.head.Header.Set("X-Amz-Meta-"+entryDigestKey, s.entryDigest(entry))
+			tc.change(s, entry, rt.head)
+			require.Equal(t, tc.want, s.HoldsEntry("/dir/a", entry))
+			require.Equal(t, []string{"HEAD /bucket/dir/a"}, rt.requests)
+		})
+	}
 }
 
 func TestS3SinkCreateEntryForwardsOnlyMd5DigestsAsContentMd5(t *testing.T) {
